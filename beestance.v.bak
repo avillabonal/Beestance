@@ -1,0 +1,1073 @@
+module test_microfono_i2s_Vumetro_3 (
+    input  wire        clk_50m,   // Reloj de 50 MHz (PIN_23)
+    input  wire        mic_sd,    // Pin SD del micrófono INMP441 (PIN_55)
+    output wire        mic_sck,   // Pin SCK hacia el micrófono (PIN_28)
+    output wire        mic_ws,    // Pin WS hacia el micrófono (PIN_33)
+    output wire        uart_tx,   // Salida UART TX hacia el PC (PIN_113)
+    output wire [11:0] leds,      // 12 LEDs del vúmetro (activo en bajo)
+    inout  wire        oled_sda,  // Pin SDA de la OLED SSD1306 (PIN_42)
+    output wire        oled_scl   // Pin SCL de la OLED SSD1306 (PIN_44)
+);
+
+    // =========================================================================
+    // ZONA DE CALIBRACIÓN DE COLMENA Y PANTALLA (SOLO EDITA ESTOS VALORES)
+    // =========================================================================
+    // 1. Banda de frecuencias sospechosa de estrés (en Hz reales, 48 a 6100 Hz)
+    //    Ajusta estos dos valores cuando hagas pruebas en campo con la colmena.
+    localparam integer ESTRES_HZ_MIN    = 350;    // Límite inferior (Hz)
+    localparam integer ESTRES_HZ_MAX    = 1200;   // Límite superior (Hz)
+
+    // 2. Umbrales de amplitud cruda de la FFT (escala 0..8192):
+    //    Referencia aproximada: 16 ≈ -54 dBFS | 48 ≈ -45 dBFS | 96 ≈ -39 dBFS | 256 ≈ -30 dBFS
+    localparam [15:0]  UMBRAL_DETECCION = 16'd48; // Debajo de esto -> "SIN DETECCION"
+    localparam [15:0]  UMBRAL_ESTRES    = 16'd96; // Mínimo en banda para sumar persistencia
+
+    // 3. Tiempos de persistencia (a ~6.5 tramas FFT por segundo):
+    //    Cada 6.5 unidades ≈ 1 segundo. Mantén ESTRES_MAX_CNT <= 36 para la barra gráfica.
+    localparam [6:0]   ESTRES_ON_CNT    = 7'd20;  // ~3.0 s sostenidos para activar ESTRES
+    localparam [6:0]   ESTRES_OFF_CNT   = 7'd10;  // ~1.5 s de calma para salir de ESTRES
+    localparam [6:0]   ESTRES_MAX_CNT   = 7'd36;  // Tope máximo de acumulación (~5.5 s)
+
+    // 4. Conversión automática de Hz a bins (Fs = 16,276.04 Hz, 1024 pts -> Δf = 15.89 Hz)
+    localparam [8:0]   ESTRES_BIN_MIN   = (ESTRES_HZ_MIN * 1024) / 16276;
+    localparam [8:0]   ESTRES_BIN_MAX   = (ESTRES_HZ_MAX * 1024) / 16276;
+    //    Posición automática del subrayado de la banda de estrés en las 64 barras
+    localparam [5:0]   ESTRES_BAR_MIN   = (ESTRES_BIN_MIN > 9'd1) ? ((ESTRES_BIN_MIN - 9'd1) / 6) : 6'd0;
+    localparam [5:0]   ESTRES_BAR_MAX   = (ESTRES_BIN_MAX > 9'd1) ? ((ESTRES_BIN_MAX - 9'd1) / 6) : 6'd0;
+
+    // 5. Configuración eléctrica del bus I2C de la pantalla OLED
+    localparam [7:0]   OLED_ADDR        = 8'h78;  // Dirección 0x3C << 1 (0x78)
+    localparam integer I2C_DIV_MAX      = 42;     // ~400 kHz SCL (~43 FPS). Si falla, subir a 84.
+
+
+    // =========================================================================
+    // BLOQUE 1: Relojes I2S: SCK = 3.125 MHz, WS = 48.828 kHz (INTACTO)
+    // =========================================================================
+    reg [9:0] cnt = 10'd0;
+    always @(posedge clk_50m) cnt <= cnt + 10'd1;
+
+    assign mic_sck = cnt[3];
+    assign mic_ws  = cnt[9];
+
+    wire flanco_subida_sck = (cnt[3:0] == 4'b1000);
+    wire [4:0] indice_bit  = cnt[8:4];
+
+
+    // =========================================================================
+    // BLOQUE 2: Captura 24 bits con ganancia digital x8 y saturación (INTACTO)
+    // =========================================================================
+    reg [23:0] shift_reg = 24'd0;
+    reg signed [15:0] muestra_x8 = 16'sd0;
+
+    wire sin_desborde = (shift_reg[23:20] == 4'b0000) || (shift_reg[23:20] == 4'b1111);
+    wire signed [15:0] muestra_ganancia = sin_desborde ? shift_reg[20:5] :
+                                          (shift_reg[23] ? -16'sd32768 : 16'sd32767);
+
+    always @(posedge clk_50m) begin
+        if (flanco_subida_sck) begin
+            if (!mic_ws && (indice_bit >= 5'd1) && (indice_bit <= 5'd24)) begin
+                shift_reg <= {shift_reg[22:0], mic_sd};
+            end
+        end
+        if (cnt == 10'd512)
+            muestra_x8 <= muestra_ganancia;
+    end
+
+
+    // =========================================================================
+    // BLOQUE 3: Filtro pasa-altos IIR (~30 Hz) para eliminar DC (INTACTO)
+    // =========================================================================
+    reg signed [23:0] dc_avg = 24'sd0;
+    wire signed [15:0] dc_est  = dc_avg[22:7];
+    wire signed [16:0] diff_dc = {muestra_x8[15], muestra_x8} - {dc_est[15], dc_est};
+    reg signed [15:0] muestra = 16'sd0;
+
+    always @(posedge clk_50m) begin
+        if (cnt == 10'd513) begin
+            dc_avg  <= dc_avg + {{7{diff_dc[16]}}, diff_dc};
+            muestra <= (diff_dc > 17'sd32767)  ?  16'sd32767 :
+                       (diff_dc < -17'sd32768) ? -16'sd32768 :
+                       diff_dc[15:0];
+        end
+    end
+
+
+    // =========================================================================
+    // BLOQUE 4: Filtro anti-aliasing de 4 muestras (INTACTO)
+    // =========================================================================
+    reg signed [15:0] s1 = 16'sd0, s2 = 16'sd0, s3 = 16'sd0;
+    wire signed [17:0] suma_4 = {{2{muestra[15]}}, muestra} +
+                                {{2{s1[15]}}, s1} +
+                                {{2{s2[15]}}, s2} +
+                                {{2{s3[15]}}, s3};
+    wire signed [15:0] onda_filtrada = suma_4[17:2];
+
+    always @(posedge clk_50m) begin
+        if (cnt == 10'd514) begin
+            s1 <= muestra;
+            s2 <= s1;
+            s3 <= s2;
+        end
+    end
+
+
+    // =========================================================================
+    // BLOQUE 5: Vúmetro de 12 LEDs en paralelo con el micrófono (INTACTO)
+    // =========================================================================
+    wire [15:0] onda_mag = onda_filtrada[15] ? (~onda_filtrada[15:0] + 16'd1) : onda_filtrada[15:0];
+    reg  [15:0] envolvente = 16'd0;
+    reg  [9:0]  decay_cnt  = 10'd0;
+
+    always @(posedge clk_50m) begin
+        if (cnt == 10'd515) begin
+            decay_cnt <= decay_cnt + 10'd1;
+            if (onda_mag > envolvente) begin
+                envolvente <= onda_mag;
+            end else if (decay_cnt == 10'd1023) begin
+                envolvente <= (envolvente > 16'd8) ? (envolvente - (envolvente >> 3)) : 16'd0;
+            end
+        end
+    end
+
+    wire [11:0] barra_leds;
+    assign barra_leds[0]  = (envolvente >= 16'd1200);
+    assign barra_leds[1]  = (envolvente >= 16'd1600);
+    assign barra_leds[2]  = (envolvente >= 16'd2150);
+    assign barra_leds[3]  = (envolvente >= 16'd2850);
+    assign barra_leds[4]  = (envolvente >= 16'd3800);
+    assign barra_leds[5]  = (envolvente >= 16'd5050);
+    assign barra_leds[6]  = (envolvente >= 16'd6700);
+    assign barra_leds[7]  = (envolvente >= 16'd8900);
+    assign barra_leds[8]  = (envolvente >= 16'd11800);
+    assign barra_leds[9]  = (envolvente >= 16'd15700);
+    assign barra_leds[10] = (envolvente >= 16'd20800);
+    assign barra_leds[11] = (envolvente >= 16'd27000);
+
+    assign leds = ~barra_leds;
+
+
+    // =========================================================================
+    // BLOQUE 6: Diezmado x3 (Fs = 16,276.04 Hz -> Nyquist 8.1 kHz) + Ventana (INTACTO)
+    // =========================================================================
+    reg [2:0] decim_cnt     = 3'd0;
+    reg       muestra_fs_ok = 1'b0;
+
+    always @(posedge clk_50m) begin
+        muestra_fs_ok <= 1'b0;
+        if (cnt == 10'd515) begin
+            if (decim_cnt == 3'd2) begin
+                decim_cnt     <= 3'd0;
+                muestra_fs_ok <= 1'b1; // 16,276.04 muestras/s
+            end else begin
+                decim_cnt <= decim_cnt + 3'd1;
+            end
+        end
+    end
+
+    reg [9:0] sample_idx = 10'd0;
+    wire [9:0] sample_idx_rev = {
+        sample_idx[0], sample_idx[1], sample_idx[2], sample_idx[3], sample_idx[4],
+        sample_idx[5], sample_idx[6], sample_idx[7], sample_idx[8], sample_idx[9]
+    };
+
+    wire [8:0] win_coef = sample_idx[9] ? (9'd511 - sample_idx[8:0]) : sample_idx[8:0];
+    wire signed [25:0] prod_win = onda_filtrada * $signed({1'b0, win_coef});
+    wire signed [15:0] muestra_ventaneada = prod_win[24:9];
+
+
+    // =========================================================================
+    // BLOQUE 7: Núcleo FFT Radix-2 DIT 1024 pts + CORDIC + Magnitud (INTACTO)
+    //           + Paso de lectura rápida hacia el Bloque 9 (OLED)
+    // =========================================================================
+    (* ramstyle = "M9K" *) reg signed [15:0] mem_re [0:1023];
+    (* ramstyle = "M9K" *) reg signed [15:0] mem_im [0:1023];
+
+    reg        ram_we   = 1'b0;
+    reg [9:0]  ram_addr = 10'd0;
+    reg signed [15:0] ram_re_d = 16'sd0, ram_im_d = 16'sd0;
+    reg signed [15:0] ram_re_q = 16'sd0, ram_im_q = 16'sd0;
+
+    always @(posedge clk_50m) begin
+        if (ram_we) begin
+            mem_re[ram_addr] <= ram_re_d;
+            mem_im[ram_addr] <= ram_im_d;
+        end
+        ram_re_q <= mem_re[ram_addr];
+        ram_im_q <= mem_im[ram_addr];
+    end
+
+    reg [3:0] stage = 4'd0;
+    reg [8:0] bf    = 9'd0;
+
+    wire [9:0] half_size = 10'd1 << stage;
+    wire [9:0] mask_j    = half_size - 10'd1;
+    wire [9:0] j_idx     = {1'b0, bf} & mask_j;
+    wire [9:0] upper_idx = ({1'b0, bf} & ~mask_j) << 1;
+    wire [9:0] idx_a     = upper_idx | j_idx;
+    wire [9:0] idx_b     = idx_a | half_size;
+    wire [8:0] twiddle_k = j_idx[8:0] << (4'd9 - stage);
+
+    reg [3:0] cordic_step = 4'd0;
+    reg signed [15:0] atan_val;
+    always @(*) begin
+        case (cordic_step)
+            4'd0:    atan_val = 16'sd8192;
+            4'd1:    atan_val = 16'sd4836;
+            4'd2:    atan_val = 16'sd2555;
+            4'd3:    atan_val = 16'sd1297;
+            4'd4:    atan_val = 16'sd651;
+            4'd5:    atan_val = 16'sd326;
+            4'd6:    atan_val = 16'sd163;
+            4'd7:    atan_val = 16'sd81;
+            4'd8:    atan_val = 16'sd41;
+            4'd9:    atan_val = 16'sd20;
+            4'd10:   atan_val = 16'sd10;
+            default: atan_val = 16'sd5;
+        endcase
+    end
+
+    reg signed [15:0] a_re = 16'sd0, a_im = 16'sd0;
+    reg signed [17:0] cx = 18'sd0, cy = 18'sd0;
+    reg signed [15:0] cz = 16'sd0;
+    reg signed [17:0] rot_re = 18'sd0, rot_im = 18'sd0;
+    reg signed [15:0] b_new_re = 16'sd0, b_new_im = 16'sd0;
+
+    wire signed [35:0] prod_k_re = cx * 18'sd19898;
+    wire signed [35:0] prod_k_im = cy * 18'sd19898;
+
+    // Aritmética con extensión de signo explícita (corregida y validada)
+    wire signed [18:0] a_re_ext   = a_re;
+    wire signed [18:0] a_im_ext   = a_im;
+    wire signed [18:0] rot_re_ext = rot_re;
+    wire signed [18:0] rot_im_ext = rot_im;
+
+    wire signed [18:0] sum_re = (a_re_ext + rot_re_ext) >>> 1;
+    wire signed [18:0] sum_im = (a_im_ext + rot_im_ext) >>> 1;
+    wire signed [18:0] dif_re = (a_re_ext - rot_re_ext) >>> 1;
+    wire signed [18:0] dif_im = (a_im_ext - rot_im_ext) >>> 1;
+
+    function signed [15:0] sat16;
+        input signed [18:0] val;
+        begin
+            if (val > 19'sd32767)       sat16 = 16'sd32767;
+            else if (val < -19'sd32768) sat16 = -16'sd32768;
+            else                        sat16 = val[15:0];
+        end
+    endfunction
+
+    wire signed [16:0] re_s = ram_re_q;
+    wire signed [16:0] im_s = ram_im_q;
+    wire [16:0] abs_re  = re_s[16] ? (-re_s) : re_s;
+    wire [16:0] abs_im  = im_s[16] ? (-im_s) : im_s;
+    wire [16:0] mag_max = (abs_re > abs_im) ? abs_re : abs_im;
+    wire [16:0] mag_min = (abs_re > abs_im) ? abs_im : abs_re;
+    wire [17:0] mag_sum = {1'b0, mag_max} + {3'b000, mag_min[16:2]} + {4'b0000, mag_min[16:3]};
+    wire [15:0] mag_16b = (mag_sum > 18'd65535) ? 16'd65535 : mag_sum[15:0];
+
+    wire signed [17:0] b_re_ext = ram_re_q;
+    wire signed [17:0] b_im_ext = ram_im_q;
+
+    // -------------------------------------------------------------------------
+    // Registros del BLOQUE 9 (Extractor de 64 barras + pico dominante para OLED)
+    // -------------------------------------------------------------------------
+    // Escala cuasi-logarítmica (~1 píxel por dB, de -54 dBFS a -8 dBFS, altura 0..45 px)
+    // Hace visibles tanto los picos altos como los armónicos secundarios.
+    function [5:0] mag_to_height;
+        input [15:0] m;
+        begin
+            if (m < 16'd16)
+                mag_to_height = 6'd0;                         // Piso de ruido (< -54 dBFS)
+            else if (m < 16'd64)
+                mag_to_height = (m - 16'd16) >> 2;            // 0..11 px  (-54 a -42 dBFS)
+            else if (m < 16'd256)
+                mag_to_height = 6'd12 + ((m - 16'd64) >> 4);  // 12..23 px (-42 a -30 dBFS)
+            else if (m < 16'd1024)
+                mag_to_height = 6'd24 + ((m - 16'd256) >> 6); // 24..35 px (-30 a -18 dBFS)
+            else if (m < 16'd3328)
+                mag_to_height = 6'd36 + ((m - 16'd1024) >> 8);// 36..44 px (-18 a -8 dBFS)
+            else
+                mag_to_height = 6'd45;                        // Tope gráfico (45 px)
+        end
+    endfunction
+
+    reg [5:0]  oled_bars [0:63]; // Altura actual (0..45 px) de las 64 barras (0..6.1 kHz)
+    integer k_init;
+    initial begin
+        for (k_init = 0; k_init < 64; k_init = k_init + 1)
+            oled_bars[k_init] = 6'd0;
+    end
+
+    reg [8:0]  scan_bin      = 9'd1;
+    reg [2:0]  grp_cnt       = 3'd0;  // Agrupa 6 bins por cada barra (~95.4 Hz/barra)
+    reg [5:0]  bar_idx       = 6'd0;  // 0..63
+    reg [15:0] bar_max       = 16'd0; // Máximo temporal dentro de los 6 bins de una barra
+
+    reg [15:0] peak_mag_tmp  = 16'd0; // Buscador del pico dominante global (bins 3..384)
+    reg [8:0]  peak_bin_tmp  = 9'd0;
+    reg [5:0]  peak_bar_tmp  = 6'd0;
+
+    // Valores congelados que se entregan al Bloque 10 al cerrar cada trama FFT
+    reg [15:0] peak_mag_lat     = 16'd0;
+    reg [8:0]  peak_bin_lat     = 9'd0;
+    reg [5:0]  peak_bar_lat     = 6'd0;
+    reg        frame_stats_done = 1'b0;
+
+    wire [15:0] cand_max      = (mag_16b > bar_max) ? mag_16b : bar_max;
+    wire [5:0]  bar_h_nueva   = mag_to_height(cand_max);
+    wire [5:0]  bar_h_previa  = oled_bars[bar_idx];
+    // Ataque instantáneo si sube, decaimiento suave (-3 px por trama) si baja
+    wire [5:0]  bar_h_suave   = (bar_h_nueva >= bar_h_previa) ? bar_h_nueva :
+                                ((bar_h_previa > 6'd3) ? (bar_h_previa - 6'd3) : 6'd0);
+
+    // Ignora bins 0..2 (< 48 Hz) para que el ruido grave no secuestre el pico
+    wire        es_nuevo_pico = (scan_bin >= 9'd3) && (mag_16b > peak_mag_tmp);
+    wire [15:0] next_peak_mag = es_nuevo_pico ? mag_16b  : peak_mag_tmp;
+    wire [8:0]  next_peak_bin = es_nuevo_pico ? scan_bin : peak_bin_tmp;
+    wire [5:0]  next_peak_bar = es_nuevo_pico ? bar_idx  : peak_bar_tmp;
+
+    // Máquina de estados principal (Captura -> FFT -> Extractor Bloque 9 -> UART)
+    localparam [4:0]
+        S_CAPTURA    = 5'd0,
+        S_CAP_FLUSH  = 5'd1,
+        S_RD_A_ADDR  = 5'd2,
+        S_RD_A_WAIT  = 5'd3,
+        S_RD_A_CAP   = 5'd4,
+        S_RD_B_CAP   = 5'd5,
+        S_CORDIC     = 5'd6,
+        S_SCALE      = 5'd7,
+        S_WR_A       = 5'd8,
+        S_WR_B       = 5'd9,
+        S_NEXT_BF    = 5'd10,
+        S_OLED_ADDR  = 5'd11,
+        S_OLED_WAIT  = 5'd12,
+        S_OLED_CAP   = 5'd13,
+        S_TX_HDR1    = 5'd14,
+        S_TX_HDR2    = 5'd15,
+        S_TX_RD_ADDR = 5'd16,
+        S_TX_RD_WAIT = 5'd17,
+        S_TX_MAG     = 5'd18,
+        S_TX_LO      = 5'd19,
+        S_TX_HI      = 5'd20;
+
+    reg [4:0]  estado     = S_CAPTURA;
+    reg [8:0]  tx_bin     = 9'd0;
+    reg [15:0] mag_reg    = 16'd0;
+    reg        uart_start = 1'b0;
+    reg [7:0]  tx_byte    = 8'd0;
+    reg        tx_busy    = 1'b0;
+
+    always @(posedge clk_50m) begin
+        ram_we           <= 1'b0;
+        uart_start       <= 1'b0;
+        frame_stats_done <= 1'b0;
+
+        case (estado)
+            S_CAPTURA: begin
+                if (muestra_fs_ok) begin
+                    ram_we   <= 1'b1;
+                    ram_addr <= sample_idx_rev;
+                    ram_re_d <= muestra_ventaneada;
+                    ram_im_d <= 16'sd0;
+
+                    if (sample_idx == 10'd1023) begin
+                        sample_idx <= 10'd0;
+                        stage      <= 4'd0;
+                        bf         <= 9'd0;
+                        estado     <= S_CAP_FLUSH;
+                    end else begin
+                        sample_idx <= sample_idx + 10'd1;
+                    end
+                end
+            end
+
+            S_CAP_FLUSH: estado <= S_RD_A_ADDR;
+
+            S_RD_A_ADDR: begin ram_addr <= idx_a; estado <= S_RD_A_WAIT; end
+            S_RD_A_WAIT: begin ram_addr <= idx_b; estado <= S_RD_A_CAP;  end
+            S_RD_A_CAP:  begin a_re <= ram_re_q; a_im <= ram_im_q; estado <= S_RD_B_CAP; end
+
+            S_RD_B_CAP: begin
+                if (twiddle_k[8]) begin
+                    cx <= b_im_ext;
+                    cy <= -b_re_ext;
+                end else begin
+                    cx <= b_re_ext;
+                    cy <= b_im_ext;
+                end
+                cz          <= -$signed({2'b00, twiddle_k[7:0], 6'd0});
+                cordic_step <= 4'd0;
+                estado      <= S_CORDIC;
+            end
+
+            S_CORDIC: begin
+                if (!cz[15]) begin
+                    cx <= cx - (cy >>> cordic_step);
+                    cy <= cy + (cx >>> cordic_step);
+                    cz <= cz - atan_val;
+                end else begin
+                    cx <= cx + (cy >>> cordic_step);
+                    cy <= cy - (cx >>> cordic_step);
+                    cz <= cz + atan_val;
+                end
+
+                if (cordic_step == 4'd11)
+                    estado <= S_SCALE;
+                else
+                    cordic_step <= cordic_step + 4'd1;
+            end
+
+            S_SCALE: begin
+                rot_re <= prod_k_re[32:15];
+                rot_im <= prod_k_im[32:15];
+                estado <= S_WR_A;
+            end
+
+            S_WR_A: begin
+                ram_we   <= 1'b1;
+                ram_addr <= idx_a;
+                ram_re_d <= sat16(sum_re);
+                ram_im_d <= sat16(sum_im);
+                b_new_re <= sat16(dif_re);
+                b_new_im <= sat16(dif_im);
+                estado   <= S_WR_B;
+            end
+
+            S_WR_B: begin
+                ram_we   <= 1'b1;
+                ram_addr <= idx_b;
+                ram_re_d <= b_new_re;
+                ram_im_d <= b_new_im;
+                estado   <= S_NEXT_BF;
+            end
+
+            S_NEXT_BF: begin
+                if (bf == 9'd511) begin
+                    bf <= 9'd0;
+                    if (stage == 4'd9) begin
+                        // Inicia recorrido rápido del Bloque 9 (bins 1..384 -> 0..6.1 kHz)
+                        scan_bin     <= 9'd1;
+                        grp_cnt      <= 3'd0;
+                        bar_idx      <= 6'd0;
+                        bar_max      <= 16'd0;
+                        peak_mag_tmp <= 16'd0;
+                        peak_bin_tmp <= 9'd0;
+                        peak_bar_tmp <= 6'd0;
+                        estado       <= S_OLED_ADDR;
+                    end else begin
+                        stage  <= stage + 4'd1;
+                        estado <= S_RD_A_ADDR;
+                    end
+                end else begin
+                    bf     <= bf + 9'd1;
+                    estado <= S_RD_A_ADDR;
+                end
+            end
+
+            // --- BLOQUE 9: Extrae 64 barras + pico dominante en ~23 µs ---
+            S_OLED_ADDR: begin
+                ram_addr <= {1'b0, scan_bin};
+                estado   <= S_OLED_WAIT;
+            end
+
+            S_OLED_WAIT: estado <= S_OLED_CAP;
+
+            S_OLED_CAP: begin
+                peak_mag_tmp <= next_peak_mag;
+                peak_bin_tmp <= next_peak_bin;
+                peak_bar_tmp <= next_peak_bar;
+
+                if (grp_cnt == 3'd5) begin
+                    oled_bars[bar_idx] <= bar_h_suave;
+                    bar_max            <= 16'd0;
+                    grp_cnt            <= 3'd0;
+                    if (bar_idx == 6'd63) begin
+                        // Congela estadísticas y avisa al Bloque 10
+                        peak_mag_lat     <= next_peak_mag;
+                        peak_bin_lat     <= next_peak_bin;
+                        peak_bar_lat     <= next_peak_bar;
+                        frame_stats_done <= 1'b1;
+                        estado           <= S_TX_HDR1;
+                    end else begin
+                        bar_idx  <= bar_idx + 6'd1;
+                        scan_bin <= scan_bin + 9'd1;
+                        estado   <= S_OLED_ADDR;
+                    end
+                end else begin
+                    bar_max  <= cand_max;
+                    grp_cnt  <= grp_cnt + 3'd1;
+                    scan_bin <= scan_bin + 9'd1;
+                    estado   <= S_OLED_ADDR;
+                end
+            end
+
+            // --- Envío serial hacia PC (se mantiene intacto en paralelo) ---
+            S_TX_HDR1: if (!tx_busy && !uart_start) begin
+                tx_byte <= 8'hAA; uart_start <= 1'b1; estado <= S_TX_HDR2;
+            end
+            S_TX_HDR2: if (!tx_busy && !uart_start) begin
+                tx_byte <= 8'h55; uart_start <= 1'b1; tx_bin <= 9'd0; estado <= S_TX_RD_ADDR;
+            end
+            S_TX_RD_ADDR: begin ram_addr <= {1'b0, tx_bin}; estado <= S_TX_RD_WAIT; end
+            S_TX_RD_WAIT: estado <= S_TX_MAG;
+            S_TX_MAG:     begin mag_reg <= mag_16b; estado <= S_TX_LO; end
+
+            S_TX_LO: if (!tx_busy && !uart_start) begin
+                tx_byte <= mag_reg[7:0]; uart_start <= 1'b1; estado <= S_TX_HI;
+            end
+            S_TX_HI: if (!tx_busy && !uart_start) begin
+                tx_byte <= mag_reg[15:8]; uart_start <= 1'b1;
+                if (tx_bin == 9'd511) begin
+                    sample_idx <= 10'd0;
+                    estado     <= S_CAPTURA;
+                end else begin
+                    tx_bin <= tx_bin + 9'd1;
+                    estado <= S_TX_RD_ADDR;
+                end
+            end
+
+            default: estado <= S_CAPTURA;
+        endcase
+    end
+
+
+    // =========================================================================
+    // BLOQUE 8: Transmisor UART TX (115,200 baudios @ 50 MHz) (INTACTO)
+    // =========================================================================
+    localparam [8:0] CLKS_PER_BIT = 9'd434;
+    reg [8:0] baud_cnt = 9'd0;
+    reg [3:0] bit_idx  = 4'd0;
+    reg [9:0] tx_shift = 10'b1111111111;
+    reg       tx_reg   = 1'b1;
+
+    always @(posedge clk_50m) begin
+        if (!tx_busy) begin
+            tx_reg <= 1'b1;
+            if (uart_start) begin
+                tx_shift <= {1'b1, tx_byte, 1'b0};
+                baud_cnt <= 9'd0;
+                bit_idx  <= 4'd0;
+                tx_busy  <= 1'b1;
+            end
+        end else begin
+            tx_reg <= tx_shift[0];
+            if (baud_cnt == CLKS_PER_BIT - 9'd1) begin
+                baud_cnt <= 9'd0;
+                if (bit_idx == 4'd9) begin
+                    tx_busy <= 1'b0;
+                end else begin
+                    bit_idx  <= bit_idx + 4'd1;
+                    tx_shift <= {1'b1, tx_shift[9:1]};
+                end
+            end else begin
+                baud_cnt <= baud_cnt + 9'd1;
+            end
+        end
+    end
+
+    assign uart_tx = tx_reg;
+
+
+    // =========================================================================
+    // BLOQUE 10: Detector de Estrés con Persistencia + Conversor Bin -> Hz (BCD)
+    // =========================================================================
+    localparam [1:0]
+        EST_SIN_DET = 2'd0, // "SIN DETECCION"
+        EST_NORMAL  = 2'd1, // "NORMAL"
+        EST_ESTRES  = 2'd2; // "ESTRES"
+
+    reg [6:0] estres_cnt     = 7'd0;
+    reg       estres_activo  = 1'b0;
+    reg [1:0] estado_colmena = EST_SIN_DET;
+
+    wire hay_sonido       = (peak_mag_lat >= UMBRAL_DETECCION);
+    wire en_banda_estres  = (peak_bin_lat >= ESTRES_BIN_MIN) && (peak_bin_lat <= ESTRES_BIN_MAX);
+    wire condicion_estres = hay_sonido && en_banda_estres && (peak_mag_lat >= UMBRAL_ESTRES);
+
+    // Convierte peak_bin_lat a Hz exactos: bin * 15.8946 ≈ (bin * 4069 + 128) >> 8
+    wire [21:0] freq_prod = (peak_bin_lat * 22'd4069) + 22'd128;
+    wire [13:0] freq_hz   = freq_prod[21:8];
+
+    // Conversor secuencial de freq_hz (0..6104 Hz) a 4 dígitos decimales BCD
+    reg [1:0]  bcd_st  = 2'd0;
+    reg [13:0] bcd_rem = 14'd0;
+    reg [3:0]  t_d3 = 4'd0, t_d2 = 4'd0, t_d1 = 4'd0;
+    reg [3:0]  bcd_d3 = 4'd0, bcd_d2 = 4'd0, bcd_d1 = 4'd0, bcd_d0 = 4'd0;
+
+    always @(posedge clk_50m) begin
+        // A. Evaluación de persistencia e histéresis una vez por trama FFT
+        if (frame_stats_done) begin
+            if (condicion_estres) begin
+                if (estres_cnt < ESTRES_MAX_CNT)
+                    estres_cnt <= estres_cnt + 7'd1;
+            end else begin
+                if (estres_cnt > 7'd0)
+                    estres_cnt <= estres_cnt - 7'd1;
+            end
+
+            // Histéresis para evitar parpadeo en la frontera de estrés
+            if (estres_cnt >= ESTRES_ON_CNT)
+                estres_activo <= 1'b1;
+            else if (estres_cnt <= ESTRES_OFF_CNT)
+                estres_activo <= 1'b0;
+
+            // Selección de uno de los 3 estados visibles
+            if (estres_activo || (estres_cnt >= ESTRES_ON_CNT))
+                estado_colmena <= EST_ESTRES;
+            else if (hay_sonido)
+                estado_colmena <= EST_NORMAL;
+            else
+                estado_colmena <= EST_SIN_DET;
+
+            // Dispara conversión a dígitos BCD para mostrar la frecuencia en Hz
+            bcd_rem <= freq_hz;
+            t_d3    <= 4'd0;
+            t_d2    <= 4'd0;
+            t_d1    <= 4'd0;
+            bcd_st  <= 2'd1;
+        end else begin
+            // B. Restas sucesivas (tarda < 0.6 µs, cero divisores pesados)
+            case (bcd_st)
+                2'd1: begin
+                    if (bcd_rem >= 14'd1000) begin
+                        bcd_rem <= bcd_rem - 14'd1000;
+                        t_d3    <= t_d3 + 4'd1;
+                    end else bcd_st <= 2'd2;
+                end
+                2'd2: begin
+                    if (bcd_rem >= 14'd100) begin
+                        bcd_rem <= bcd_rem - 14'd100;
+                        t_d2    <= t_d2 + 4'd1;
+                    end else bcd_st <= 2'd3;
+                end
+                2'd3: begin
+                    if (bcd_rem >= 14'd10) begin
+                        bcd_rem <= bcd_rem - 14'd10;
+                        t_d1    <= t_d1 + 4'd1;
+                    end else begin
+                        bcd_d3 <= t_d3;
+                        bcd_d2 <= t_d2;
+                        bcd_d1 <= t_d1;
+                        bcd_d0 <= bcd_rem[3:0];
+                        bcd_st <= 2'd0;
+                    end
+                end
+                default: bcd_st <= 2'd0;
+            endcase
+        end
+    end
+
+
+    // =========================================================================
+    // BLOQUE 11: Generador Gráfico OLED 128x64 (Píxeles al vuelo + Fuente 5x7)
+    //            Edita aquí si quieres cambiar posiciones, textos o estilo.
+    // =========================================================================
+    // Temporizador suave (~1.5 Hz) para el parpadeo del recuadro "ESTRES"
+    reg [24:0] blink_cnt = 25'd0;
+    always @(posedge clk_50m) blink_cnt <= blink_cnt + 25'd1;
+
+    // Códigos internos de los caracteres usados en pantalla (5 bits)
+    localparam [4:0]
+        CH_SPC = 5'd10, CH_DSH = 5'd11, CH_H = 5'd12, CH_z = 5'd13,
+        CH_S   = 5'd14, CH_I   = 5'd15, CH_N = 5'd16, CH_D = 5'd17,
+        CH_E   = 5'd18, CH_T   = 5'd19, CH_C = 5'd20, CH_O = 5'd21,
+        CH_R   = 5'd22, CH_M   = 5'd23, CH_A = 5'd24, CH_L = 5'd25,
+        CH_k   = 5'd26;
+
+    // 11A. ROM de fuente 5x7 (col_c = 0..4 dibuja letra, col_c = 5 es espacio)
+    function [7:0] font_rom;
+        input [4:0] ch;
+        input [2:0] c;
+        begin
+            if (c >= 3'd5) font_rom = 8'h00;
+            else case (ch)
+                5'd0: case(c) 0:font_rom=8'h3E; 1:font_rom=8'h51; 2:font_rom=8'h49; 3:font_rom=8'h45; default:font_rom=8'h3E; endcase // 0
+                5'd1: case(c) 0:font_rom=8'h00; 1:font_rom=8'h42; 2:font_rom=8'h7F; 3:font_rom=8'h40; default:font_rom=8'h00; endcase // 1
+                5'd2: case(c) 0:font_rom=8'h42; 1:font_rom=8'h61; 2:font_rom=8'h51; 3:font_rom=8'h49; default:font_rom=8'h46; endcase // 2
+                5'd3: case(c) 0:font_rom=8'h22; 1:font_rom=8'h41; 2:font_rom=8'h49; 3:font_rom=8'h49; default:font_rom=8'h36; endcase // 3
+                5'd4: case(c) 0:font_rom=8'h18; 1:font_rom=8'h14; 2:font_rom=8'h12; 3:font_rom=8'h7F; default:font_rom=8'h10; endcase // 4
+                5'd5: case(c) 0:font_rom=8'h27; 1:font_rom=8'h45; 2:font_rom=8'h45; 3:font_rom=8'h45; default:font_rom=8'h39; endcase // 5
+                5'd6: case(c) 0:font_rom=8'h3C; 1:font_rom=8'h4A; 2:font_rom=8'h49; 3:font_rom=8'h49; default:font_rom=8'h30; endcase // 6
+                5'd7: case(c) 0:font_rom=8'h01; 1:font_rom=8'h71; 2:font_rom=8'h09; 3:font_rom=8'h05; default:font_rom=8'h03; endcase // 7
+                5'd8: case(c) 0:font_rom=8'h36; 1:font_rom=8'h49; 2:font_rom=8'h49; 3:font_rom=8'h49; default:font_rom=8'h36; endcase // 8
+                5'd9: case(c) 0:font_rom=8'h06; 1:font_rom=8'h49; 2:font_rom=8'h49; 3:font_rom=8'h29; default:font_rom=8'h1E; endcase // 9
+                CH_DSH: font_rom = 8'h08;
+                CH_H: case(c) 0:font_rom=8'h7F; 1:font_rom=8'h08; 2:font_rom=8'h08; 3:font_rom=8'h08; default:font_rom=8'h7F; endcase
+                CH_z: case(c) 0:font_rom=8'h44; 1:font_rom=8'h64; 2:font_rom=8'h54; 3:font_rom=8'h4C; default:font_rom=8'h44; endcase
+                CH_S: case(c) 0:font_rom=8'h26; 1:font_rom=8'h49; 2:font_rom=8'h49; 3:font_rom=8'h49; default:font_rom=8'h32; endcase
+                CH_I: case(c) 0:font_rom=8'h00; 1:font_rom=8'h41; 2:font_rom=8'h7F; 3:font_rom=8'h41; default:font_rom=8'h00; endcase
+                CH_N: case(c) 0:font_rom=8'h7F; 1:font_rom=8'h04; 2:font_rom=8'h08; 3:font_rom=8'h10; default:font_rom=8'h7F; endcase
+                CH_D: case(c) 0:font_rom=8'h7F; 1:font_rom=8'h41; 2:font_rom=8'h41; 3:font_rom=8'h22; default:font_rom=8'h1C; endcase
+                CH_E: case(c) 0:font_rom=8'h7F; 1:font_rom=8'h49; 2:font_rom=8'h49; 3:font_rom=8'h49; default:font_rom=8'h41; endcase
+                CH_T: case(c) 0:font_rom=8'h01; 1:font_rom=8'h01; 2:font_rom=8'h7F; 3:font_rom=8'h01; default:font_rom=8'h01; endcase
+                CH_C: case(c) 0:font_rom=8'h3E; 1:font_rom=8'h41; 2:font_rom=8'h41; 3:font_rom=8'h41; default:font_rom=8'h22; endcase
+                CH_O: case(c) 0:font_rom=8'h3E; 1:font_rom=8'h41; 2:font_rom=8'h41; 3:font_rom=8'h41; default:font_rom=8'h3E; endcase
+                CH_R: case(c) 0:font_rom=8'h7F; 1:font_rom=8'h09; 2:font_rom=8'h19; 3:font_rom=8'h29; default:font_rom=8'h46; endcase
+                CH_M: case(c) 0:font_rom=8'h7F; 1:font_rom=8'h02; 2:font_rom=8'h0C; 3:font_rom=8'h02; default:font_rom=8'h7F; endcase
+                CH_A: case(c) 0:font_rom=8'h7E; 1:font_rom=8'h11; 2:font_rom=8'h11; 3:font_rom=8'h11; default:font_rom=8'h7E; endcase
+                CH_L: case(c) 0:font_rom=8'h7F; 1:font_rom=8'h40; 2:font_rom=8'h40; 3:font_rom=8'h40; default:font_rom=8'h40; endcase
+                CH_k: case(c) 0:font_rom=8'h7F; 1:font_rom=8'h10; 2:font_rom=8'h28; 3:font_rom=8'h44; default:font_rom=8'h00; endcase
+                default: font_rom = 8'h00; // Espacio
+            endcase
+        end
+    endfunction
+
+    // Coordenadas del siguiente píxel que el Bloque 12 va a enviar a la OLED
+    reg  [10:0] byte_idx;
+    wire [10:0] next_idx    = byte_idx + 11'd1;
+    wire [10:0] pix_idx_11  = next_idx - 11'd2;
+    wire [6:0]  col         = pix_idx_11[6:0]; // Columna 0..127
+    wire [2:0]  page        = pix_idx_11[9:7]; // Página 0..7 (8 px de alto c/u)
+
+    // 11B. Decodificador de texto para zona izquierda (cols 2..37) y derecha (cols 48..125)
+    wire en_txt_izq = (col >= 7'd2)  && (col <= 7'd37);  // 6 caracteres (6 px c/u)
+    wire en_txt_der = (col >= 7'd48) && (col <= 7'd125); // 13 caracteres (6 px c/u)
+    wire [6:0] rel_col = en_txt_izq ? (col - 7'd2) : (col - 7'd48);
+
+    reg [3:0] char_slot; // Posición del carácter (0..12)
+    reg [2:0] glyph_col; // Columna interna dentro del carácter (0..5)
+    always @(*) begin
+        if      (rel_col < 7'd6)  begin char_slot = 4'd0;  glyph_col = rel_col[2:0]; end
+        else if (rel_col < 7'd12) begin char_slot = 4'd1;  glyph_col = rel_col - 7'd6; end
+        else if (rel_col < 7'd18) begin char_slot = 4'd2;  glyph_col = rel_col - 7'd12; end
+        else if (rel_col < 7'd24) begin char_slot = 4'd3;  glyph_col = rel_col - 7'd18; end
+        else if (rel_col < 7'd30) begin char_slot = 4'd4;  glyph_col = rel_col - 7'd24; end
+        else if (rel_col < 7'd36) begin char_slot = 4'd5;  glyph_col = rel_col - 7'd30; end
+        else if (rel_col < 7'd42) begin char_slot = 4'd6;  glyph_col = rel_col - 7'd36; end
+        else if (rel_col < 7'd48) begin char_slot = 4'd7;  glyph_col = rel_col - 7'd42; end
+        else if (rel_col < 7'd54) begin char_slot = 4'd8;  glyph_col = rel_col - 7'd48; end
+        else if (rel_col < 7'd60) begin char_slot = 4'd9;  glyph_col = rel_col - 7'd54; end
+        else if (rel_col < 7'd66) begin char_slot = 4'd10; glyph_col = rel_col - 7'd60; end
+        else if (rel_col < 7'd72) begin char_slot = 4'd11; glyph_col = rel_col - 7'd66; end
+        else                      begin char_slot = 4'd12; glyph_col = rel_col - 7'd72; end
+    end
+
+    // Selección del carácter según página y zona
+    reg [4:0] char_code;
+    always @(*) begin
+        char_code = CH_SPC;
+        if (page == 3'd0 && en_txt_izq) begin
+            // Frecuencia pico en vivo (ej. " 493Hz", "1205Hz" o "----Hz" en silencio)
+            if (estado_colmena == EST_SIN_DET) begin
+                case (char_slot)
+                    4'd0, 4'd1, 4'd2, 4'd3: char_code = CH_DSH;
+                    4'd4:                   char_code = CH_H;
+                    4'd5:                   char_code = CH_z;
+                    default:                char_code = CH_SPC;
+                endcase
+            end else begin
+                case (char_slot)
+                    4'd0:    char_code = (bcd_d3 == 4'd0) ? CH_SPC : {1'b0, bcd_d3};
+                    4'd1:    char_code = (bcd_d3 == 4'd0 && bcd_d2 == 4'd0) ? CH_SPC : {1'b0, bcd_d2};
+                    4'd2:    char_code = {1'b0, bcd_d1};
+                    4'd3:    char_code = {1'b0, bcd_d0};
+                    4'd4:    char_code = CH_H;
+                    4'd5:    char_code = CH_z;
+                    default: char_code = CH_SPC;
+                endcase
+            end
+        end else if (page == 3'd0 && en_txt_der) begin
+            // Indicador de 3 estados a la derecha: "SIN DETECCION", "NORMAL", "ESTRES"
+            case (estado_colmena)
+                EST_SIN_DET: begin
+                    case (char_slot)
+                        4'd0:  char_code = CH_S;  4'd1:  char_code = CH_I;
+                        4'd2:  char_code = CH_N;  4'd3:  char_code = CH_SPC;
+                        4'd4:  char_code = CH_D;  4'd5:  char_code = CH_E;
+                        4'd6:  char_code = CH_T;  4'd7:  char_code = CH_E;
+                        4'd8:  char_code = CH_C;  4'd9:  char_code = CH_C;
+                        4'd10: char_code = CH_I;  4'd11: char_code = CH_O;
+                        4'd12: char_code = CH_N;  default: char_code = CH_SPC;
+                    endcase
+                end
+                EST_NORMAL: begin
+                    case (char_slot)
+                        4'd3: char_code = CH_N;  4'd4: char_code = CH_O;
+                        4'd5: char_code = CH_R;  4'd6: char_code = CH_M;
+                        4'd7: char_code = CH_A;  4'd8: char_code = CH_L;
+                        default: char_code = CH_SPC;
+                    endcase
+                end
+                default: begin // EST_ESTRES
+                    case (char_slot)
+                        4'd3: char_code = CH_E;  4'd4: char_code = CH_S;
+                        4'd5: char_code = CH_T;  4'd6: char_code = CH_R;
+                        4'd7: char_code = CH_E;  4'd8: char_code = CH_S;
+                        default: char_code = CH_SPC;
+                    endcase
+                end
+            endcase
+        end else if (page == 3'd1 && en_txt_izq) begin
+            // Etiqueta de rango del espectro debajo de la frecuencia: "0-6kHz"
+            case (char_slot)
+                4'd0: char_code = 5'd0;    4'd1: char_code = CH_DSH;
+                4'd2: char_code = 5'd6;    4'd3: char_code = CH_k;
+                4'd4: char_code = CH_H;    4'd5: char_code = CH_z;
+                default: char_code = CH_SPC;
+            endcase
+        end
+    end
+
+    wire [7:0] glyph_byte = (en_txt_izq || en_txt_der) ? font_rom(char_code, glyph_col) : 8'h00;
+
+    // 11C. Composición de Página 0 (Frecuencia + Estado con parpadeo invertido en ESTRES)
+    wire en_caja_estado = (col >= 7'd46);
+    wire invertir_estres = (estado_colmena == EST_ESTRES) && !blink_cnt[24];
+    wire [7:0] page0_byte = (en_caja_estado && invertir_estres) ? ~glyph_byte : glyph_byte;
+
+    // 11D. Composición de Página 1 ("0-6kHz" + Barra de persistencia de estrés)
+    //      Marco externo: cols 48..123 | Interior activo: cols 50..121 (72 px = 36*2)
+    wire [6:0] pbar_col  = col - 7'd50;
+    wire [6:0] pbar_fill = {estres_cnt[5:0], 1'b0};     // 2 px por unidad de persistencia
+    wire [6:0] pbar_trig = {ESTRES_ON_CNT[5:0], 1'b0};  // Marca donde dispara ESTRES
+    reg  [7:0] page1_bar;
+    always @(*) begin
+        if (col == 7'd48 || col == 7'd123)
+            page1_bar = 8'b0111_1110; // Bordes laterales del marco (y=9..14)
+        else if (col == 7'd49 || col == 7'd122)
+            page1_bar = 8'b0100_0010; // Margen interior de 1 px
+        else if (col >= 7'd50 && col <= 7'd121) begin
+            if (pbar_col < pbar_fill)
+                page1_bar = 8'b0111_1110; // Barra llena
+            else if (pbar_col == pbar_trig)
+                page1_bar = 8'b0110_0110; // Marca visual del umbral de disparo ESTRES
+            else
+                page1_bar = 8'b0100_0010; // Interior vacío (solo borde arriba/abajo)
+        end else begin
+            page1_bar = 8'h00;
+        end
+    end
+    wire [7:0] page1_byte = en_txt_izq ? glyph_byte : page1_bar;
+
+    // 11E. Composición de Páginas 2..7 (64 barras FFT 0..6.1 kHz + puntero + banda)
+    wire [5:0] bar_id      = col[6:1];   // 0..63 (cada barra = 1 px ancho + 1 px espacio)
+    wire       es_espacio  = col[0];     // 1 en columnas impares para separar picos con nitidez
+    wire [5:0] cur_bar_h   = oled_bars[bar_id];
+    wire [5:0] y_top       = 6'd62 - cur_bar_h;
+
+    // Subrayado inferior (y=63) marcando la banda de estrés configurada
+    wire en_marca_banda = (bar_id >= ESTRES_BAR_MIN) && (bar_id <= ESTRES_BAR_MAX);
+    // Puntero superior (y=16..17) exactamente sobre la barra del pico dominante
+    wire es_puntero_pico = (estado_colmena != EST_SIN_DET) && !es_espacio && (bar_id == peak_bar_lat);
+
+    wire [5:0] y0 = {page, 3'd0}; wire [5:0] y1 = {page, 3'd1};
+    wire [5:0] y2 = {page, 3'd2}; wire [5:0] y3 = {page, 3'd3};
+    wire [5:0] y4 = {page, 3'd4}; wire [5:0] y5 = {page, 3'd5};
+    wire [5:0] y6 = {page, 3'd6}; wire [5:0] y7 = {page, 3'd7};
+
+    wire [7:0] spec_byte = {
+        (page == 3'd7) ? en_marca_banda : (!es_espacio && (y7 >= y_top)), // bit 7: y=63 (banda estrés)
+        (page == 3'd7) ? 1'b1           : (!es_espacio && (y6 >= y_top)), // bit 6: y=62 (línea base)
+        (!es_espacio && (y5 >= y_top)),
+        (!es_espacio && (y4 >= y_top)),
+        (!es_espacio && (y3 >= y_top)),
+        (!es_espacio && (y2 >= y_top)),
+        (page == 3'd2 && es_puntero_pico) | (!es_espacio && (y1 >= y_top)),
+        (page == 3'd2) ? es_puntero_pico  : (!es_espacio && (y0 >= y_top)) // bit 0: y=16 (puntero pico)
+    };
+
+    // Byte final enviado al motor I2C según la página actual
+    wire [7:0] frame_pixel = (page == 3'd0) ? page0_byte :
+                             (page == 3'd1) ? page1_byte :
+                                              spec_byte;
+
+
+    // =========================================================================
+    // BLOQUE 12: Motor I2C Maestro SSD1306 (Tu test_pantalla validado a ~400 kHz)
+    // =========================================================================
+    // Reset interno exclusivo para estabilizar la OLED (~20 ms tras encender)
+    reg [19:0] por_cnt    = 20'd0;
+    reg        oled_rst_n = 1'b0;
+
+    always @(posedge clk_50m) begin
+        if (por_cnt < 20'd1_000_000) begin
+            por_cnt    <= por_cnt + 20'd1;
+            oled_rst_n <= 1'b0;
+        end else begin
+            oled_rst_n <= 1'b1;
+        end
+    end
+
+    // Divisor de reloj I2C (~400 kHz con I2C_DIV_MAX = 42)
+    reg [8:0] i2c_div_cnt;
+    reg       i2c_tick;
+
+    always @(posedge clk_50m or negedge oled_rst_n) begin
+        if (!oled_rst_n) begin
+            i2c_div_cnt <= 9'd0;
+            i2c_tick    <= 1'b0;
+        end else if (i2c_div_cnt == I2C_DIV_MAX - 1) begin
+            i2c_div_cnt <= 9'd0;
+            i2c_tick    <= 1'b1;
+        end else begin
+            i2c_div_cnt <= i2c_div_cnt + 9'd1;
+            i2c_tick    <= 1'b0;
+        end
+    end
+
+    // Salidas en colector abierto (open-drain, pull-ups integrados en la OLED)
+    reg sda_oe;
+    reg scl_oe;
+    assign oled_sda = sda_oe ? 1'b0 : 1'bz;
+    assign oled_scl = scl_oe ? 1'b0 : 1'bz;
+
+    localparam [2:0]
+        O_IDLE  = 3'd0,
+        O_START = 3'd1,
+        O_SEND  = 3'd2,
+        O_ACK   = 3'd3,
+        O_STOP  = 3'd4;
+
+    reg [2:0] o_state;
+    reg [7:0] o_shreg;
+    reg [3:0] o_bit_cnt;
+    reg [1:0] o_phase;
+    reg       tx_fase; // 0 = Inicialización SSD1306 (una vez), 1 = Refresco continuo
+
+    // Secuencia de inicialización SSD1306 (27 bytes: fija ventana exacta 0..127, 0..7)
+    function [7:0] get_init_byte(input [10:0] idx);
+        case (idx)
+            11'd0:   get_init_byte = OLED_ADDR;
+            11'd1:   get_init_byte = 8'h00; // Flujo de comandos
+            11'd2:   get_init_byte = 8'hAE; // Display OFF
+            11'd3:   get_init_byte = 8'hD5; get_init_byte = 8'hD5;
+            11'd4:   get_init_byte = 8'h80;
+            11'd5:   get_init_byte = 8'hA8;
+            11'd6:   get_init_byte = 8'h3F;
+            11'd7:   get_init_byte = 8'hD3;
+            11'd8:   get_init_byte = 8'h00;
+            11'd9:   get_init_byte = 8'h40;
+            11'd10:  get_init_byte = 8'h8D; // Charge Pump ON
+            11'd11:  get_init_byte = 8'h14;
+            11'd12:  get_init_byte = 8'h20; // Modo de direccionamiento horizontal
+            11'd13:  get_init_byte = 8'h00;
+            11'd14:  get_init_byte = 8'h21; // Ventana columnas 0..127
+            11'd15:  get_init_byte = 8'd0;
+            11'd16:  get_init_byte = 8'd127;
+            11'd17:  get_init_byte = 8'h22; // Ventana páginas 0..7
+            11'd18:  get_init_byte = 8'd0;
+            11'd19:  get_init_byte = 8'd7;
+            11'd20:  get_init_byte = 8'hA1; // Orientación horizontal normal
+            11'd21:  get_init_byte = 8'hC8; // Orientación vertical normal
+            11'd22:  get_init_byte = 8'hDA;
+            11'd23:  get_init_byte = 8'h12;
+            11'd24:  get_init_byte = 8'h81; // Contraste
+            11'd25:  get_init_byte = 8'hCF;
+            11'd26:  get_init_byte = 8'hAF; // Display ON
+            default: get_init_byte = 8'hAF;
+        endcase
+    endfunction
+
+    function [7:0] get_data_byte(input [10:0] idx, input [7:0] pix);
+        case (idx)
+            11'd0:   get_data_byte = OLED_ADDR;
+            11'd1:   get_data_byte = 8'h40; // Flujo de datos GDDRAM
+            default: get_data_byte = pix;
+        endcase
+    endfunction
+
+    wire [10:0] o_max_idx   = (tx_fase == 1'b0) ? 11'd26 : 11'd1025;
+    wire [7:0]  o_next_byte = (tx_fase == 1'b0) ? get_init_byte(next_idx)
+                                                : get_data_byte(next_idx, frame_pixel);
+
+    always @(posedge clk_50m or negedge oled_rst_n) begin
+        if (!oled_rst_n) begin
+            o_state   <= O_IDLE;
+            sda_oe    <= 1'b0;
+            scl_oe    <= 1'b0;
+            o_shreg   <= 8'd0;
+            o_bit_cnt <= 4'd0;
+            o_phase   <= 2'd0;
+            byte_idx  <= 11'd0;
+            tx_fase   <= 1'b0;
+        end else if (i2c_tick) begin
+            case (o_state)
+                O_IDLE: begin
+                    sda_oe   <= 1'b0;
+                    scl_oe   <= 1'b0;
+                    byte_idx <= 11'd0;
+                    tx_fase  <= 1'b0;
+                    o_phase  <= 2'd0;
+                    o_state  <= O_START;
+                end
+
+                O_START: begin
+                    case (o_phase)
+                        2'd0: begin scl_oe <= 1'b0; sda_oe <= 1'b0; o_phase <= 2'd1; end
+                        2'd1: begin sda_oe <= 1'b1; o_phase <= 2'd2; end
+                        2'd2: begin
+                            scl_oe    <= 1'b1;
+                            o_shreg   <= OLED_ADDR;
+                            o_bit_cnt <= 4'd7;
+                            o_phase   <= 2'd0;
+                            o_state   <= O_SEND;
+                        end
+                        default: o_phase <= 2'd0;
+                    endcase
+                end
+
+                O_SEND: begin
+                    case (o_phase)
+                        2'd0: begin
+                            scl_oe  <= 1'b1;
+                            sda_oe  <= ~o_shreg[7];
+                            o_phase <= 2'd1;
+                        end
+                        2'd1: begin
+                            scl_oe  <= 1'b0;
+                            o_phase <= 2'd2;
+                        end
+                        2'd2: begin
+                            scl_oe  <= 1'b1;
+                            o_shreg <= {o_shreg[6:0], 1'b0};
+                            o_phase <= 2'd0;
+                            if (o_bit_cnt == 4'd0)
+                                o_state <= O_ACK;
+                            else
+                                o_bit_cnt <= o_bit_cnt - 4'd1;
+                        end
+                        default: o_phase <= 2'd0;
+                    endcase
+                end
+
+                O_ACK: begin
+                    case (o_phase)
+                        2'd0: begin scl_oe <= 1'b1; sda_oe <= 1'b0; o_phase <= 2'd1; end
+                        2'd1: begin scl_oe <= 1'b0; o_phase <= 2'd2; end
+                        2'd2: begin
+                            scl_oe  <= 1'b1;
+                            o_phase <= 2'd0;
+                            if (byte_idx < o_max_idx) begin
+                                byte_idx  <= next_idx;
+                                o_shreg   <= o_next_byte;
+                                o_bit_cnt <= 4'd7;
+                                o_state   <= O_SEND;
+                            end else begin
+                                o_state <= O_STOP;
+                            end
+                        end
+                        default: o_phase <= 2'd0;
+                    endcase
+                end
+
+                O_STOP: begin
+                    case (o_phase)
+                        2'd0: begin scl_oe <= 1'b1; sda_oe <= 1'b1; o_phase <= 2'd1; end
+                        2'd1: begin scl_oe <= 1'b0; o_phase <= 2'd2; end
+                        2'd2: begin
+                            sda_oe   <= 1'b0;
+                            o_phase  <= 2'd0;
+                            byte_idx <= 11'd0;
+                            if (tx_fase == 1'b0)
+                                tx_fase <= 1'b1;
+                            o_state <= O_START;
+                        end
+                        default: o_phase <= 2'd0;
+                    endcase
+                end
+
+                default: o_state <= O_IDLE;
+            endcase
+        end
+    end
+
+endmodule
